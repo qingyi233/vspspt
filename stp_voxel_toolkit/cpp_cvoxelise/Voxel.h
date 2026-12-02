@@ -58,9 +58,9 @@ public:
 	void save_mesh(std::string);
 
 private:
+	double dx, dy, dz; // Cell spacing used by the most recent voxelization.
 	double __meshXmin, __meshYmin, __meshZmin, __meshXmax, __meshYmax, __meshZmax;
-	py::array_t<int> _VOXELISE(py::array_t<double> , py::array_t<double> , py::array_t<double>, py::array_t<double>);
-	py::array_t<int> _VOXELISE_Parallel(py::array_t<double>, py::array_t<double>, py::array_t<double>, py::array_t<double>);
+	py::array_t<int> _VOXELISE(py::array_t<double> , py::array_t<double> , py::array_t<double>, py::array_t<double>, bool parallel);
 
 };
 

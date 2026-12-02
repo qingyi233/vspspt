@@ -105,3 +105,49 @@ class NonDesignTests(unittest.TestCase):
             select_non_design(self.analysis, self.geometry, self.output)
         self.assertFalse(self.output.exists())
         self.assertEqual(self.analysis.read_text(encoding="ascii"), self.source)
+
+    def test_invalid_material_cards_preserve_existing_output(self):
+        bad = [
+            ("COARSE         2       2", "COARSE         7       2", "outside analysis BOX"),
+            ("COARSE         2       2", "COARSE         2       8", "unsupported COARSE"),
+            ("COARSE         4       2", "COARSE         2       2", "unsupported COARSE"),
+            ("MATB           2", "COMMENT        2", "require both"),
+            ("                       1\nENDDATA", "                        \nENDDATA", "values, expected"),
+        ]
+        self.output.write_bytes(b"previous")
+        for original, replacement, error in bad:
+            with self.subTest(error=error):
+                self.analysis.write_text(self.source.replace(original, replacement), encoding="ascii")
+                with self.assertRaisesRegex(ValueError, error):
+                    select_non_design(self.analysis, self.geometry, self.output)
+                self.assertEqual(self.output.read_bytes(), b"previous")
+
+    def test_invalid_grid_header_and_disjoint_closed_region(self):
+        from non_design_to_vgm import read_analysis_grid
+        for text, error in [
+            (self.source.replace(self.box, ""), "BOX card"),
+            (self.source.replace("     6.0", "     nan"), "Invalid lengths"),
+            (self.source.replace("$ ORIGIN 10 20 30", "$ no origin"), "explicit origin"),
+        ]:
+            self.analysis.write_text(text)
+            with self.assertRaisesRegex(ValueError, error):
+                read_analysis_grid(self.analysis)
+        self.analysis.write_text(self.source)
+        self.write_region((-5, -4, -3), (-1, -1, -1))
+        with self.assertRaisesRegex(ValueError, "does not overlap"):
+            select_non_design(self.analysis, self.geometry, self.output)
+
+    def test_non_design_cli_success_and_invalid_origin(self):
+        import subprocess
+        import sys
+        tool = Path(__file__).resolve().parents[1] / "non_design_to_vgm.py"
+        args = [sys.executable, str(tool), "--analysis", str(self.analysis), "--output",
+                str(self.output), "--geometry", str(self.geometry)]
+        result = subprocess.run(args, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("19 solid fine cells", result.stdout)
+        previous = self.output.read_bytes()
+        result = subprocess.run(args + ["--origin", "1", "2", "3"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("differs", result.stderr)
+        self.assertEqual(self.output.read_bytes(), previous)

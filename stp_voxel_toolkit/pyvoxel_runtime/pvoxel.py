@@ -1,4 +1,6 @@
 import os
+import multiprocessing
+from joblib import Parallel, delayed
 import numpy as np
 import meshWriter
 
@@ -6,6 +8,7 @@ import meshWriter
 
 VOXEL_PYTHON_VERSION = "3.9.6"
 PYPRINT = 1
+NUM_CORES = multiprocessing.cpu_count()
 
 __version__ = VOXEL_PYTHON_VERSION
 moduledir = os.path.dirname(os.path.realpath(__file__))
@@ -40,56 +43,34 @@ def stlGetFormat(filename):
     
     Return a string value.
     """
-    fid = open(filename,'rb')
-    fid.seek(0,2)                # Go to the end of the file
-    fidSIZE = fid.tell()         # Check the size of the file
-    if (fidSIZE-84)%50 > 0:
-        stlformat = 'ascii'
-    else:
-        fid.seek(0,0)            # go to the beginning of the file
-        header  = fid.read(80).decode() 
-        isSolid = header[0:5]=='solid'
-        fid.seek(-80,2)          # go to the end of the file minus 80 characters
-        tail       = fid.read(80)
-        isEndSolid = tail.find(b'endsolid')+1
-
-        if isSolid & isEndSolid:
-            stlformat = 'ascii'
-        else:
-            stlformat = 'binary'
-    fid.close()
-    return stlformat
+    with open(filename, 'rb') as f:
+        size = f.seek(0, 2)
+        f.seek(80)
+        count = int.from_bytes(f.read(4), "little")
+    return "binary" if size == 84 + 50 * count else "ascii"
 
 
 def __READ_stlascii(stlFILENAME):
     '''
     Read mesh data in the form of an ascii <*.stl> file
     '''
-    fidIN = open(stlFILENAME,'r')
-    fidCONTENTlist = [line.strip() for line in fidIN.readlines() if line.strip()]     #Read all the lines and Remove all blank lines
-    fidCONTENT = np.array(fidCONTENTlist)
-    fidIN.close()
-
-    # Read the STL name
-    line1 = fidCONTENT[0]
-    if (len(line1) >= 7):
-        stlname = line1[6:]
-    else:
-        stlname = 'unnamed_object'; 
-
-    # Read the vector normals
-    stringNORMALS = fidCONTENT[np.char.find(fidCONTENT,'facet normal')+1 > 0]
-    coordN  = np.array(np.char.split(stringNORMALS).tolist())[:,2:].astype(float)
-
-    # Read the vertex coordinates
-    facetTOTAL       = stringNORMALS.size
-    stringVERTICES   = fidCONTENT[np.char.find(fidCONTENT,'vertex')+1 > 0]
-    coordVall = np.array(np.char.split(stringVERTICES).tolist())[:,1:].astype(float)
-    cotemp           = coordVall.reshape((3,facetTOTAL,3),order='F')
-    coordV    = cotemp.transpose(1,2,0)
-
-    return [coordV,coordN,stlname]
-
+    normals, vertices = [], []
+    with open(stlFILENAME, encoding="utf-8-sig", errors="replace") as stream:
+        name = stream.readline().strip()[6:] or "unnamed_object"
+        for line in stream:
+            fields = line.split()
+            if fields[:2] == ["facet", "normal"]:
+                values, target = fields[2:], normals
+            elif fields[:1] == ["vertex"]:
+                values, target = fields[1:], vertices
+            else:
+                continue
+            if len(values) != 3:
+                raise ValueError("STL coordinates require three numbers")
+            target.append(tuple(map(float, values)))
+    if not normals or len(vertices) != 3 * len(normals):
+        raise ValueError("STL must contain three vertices per facet")
+    return np.array(vertices).reshape(-1, 3, 3).transpose(0, 2, 1), np.array(normals), name
 
 
 def __READ_stlbinary(stlFILENAME):
@@ -129,7 +110,8 @@ class Voxel:
         """
         Voxel class initializtion function
         """
-        self._Nx, self._Ny, self._Nz = size
+        self._Nx, self._Ny, self._Nz = size or (0, 0, 0)
+        self._voxelgrid = None
         self._nnod = 0
         self._nele = 0
         self.__meshXmin = 0
@@ -219,149 +201,39 @@ class Voxel:
 
         "gridCOx",  "gridCOy",  "gridCOz"
         """
-        ### READ INPUT PARAMETERS
-        if isinstance(mesharg, str):
-            meshXYZ = Read_stl(mesharg)[0]
-        elif isinstance(mesharg, np.ndarray):
-            meshXYZ = mesharg
-        ### IDENTIFY THE MIN AND MAX X,Y,Z COORDINATES OF THE POLYGON MESH
-        #======================================================
-        self.__meshXmin = meshXYZ[:,0,:].min()
-        self.__meshXmax = meshXYZ[:,0,:].max()
-        self.__meshYmin = meshXYZ[:,1,:].min()
-        self.__meshYmax = meshXYZ[:,1,:].max()
-        self.__meshZmin = meshXYZ[:,2,:].min()
-        self.__meshZmax = meshXYZ[:,2,:].max()
-        ### The output grid will be defined by the coordinates in gridCOx, gridCOy, gridCOz
-        voxwidth  = (self.__meshXmax-self.__meshXmin)/(self._Nx+1/2)
-        self._gridCOx   = np.arange(self.__meshXmin+voxwidth/2, self.__meshXmax-voxwidth/2, voxwidth)  
-        voxwidth  = (self.__meshYmax-self.__meshYmin)/(self._Ny+1/2)
-        self._gridCOy   = np.arange(self.__meshYmin+voxwidth/2, self.__meshYmax-voxwidth/2, voxwidth)    
-        voxwidth  = (self.__meshZmax-self.__meshZmin)/(self._Nz+1/2)
-        self._gridCOz   = np.arange(self.__meshZmin+voxwidth/2, self.__meshZmax-voxwidth/2, voxwidth)  
-
+        if min(self._Nx, self._Ny, self._Nz) < 1:
+            raise ValueError("Grid dimensions must be positive")
+        if not ray or not set(ray) <= set("xyz") or len(set(ray)) != len(ray):
+            raise ValueError("ray must contain distinct axes from xyz")
+        mesh = Read_stl(mesharg)[0] if isinstance(mesharg, str) else np.asarray(mesharg)
+        if mesh.ndim != 3 or mesh.shape[1:] != (3, 3) or not mesh.size or not np.isfinite(mesh).all():
+            raise ValueError("Mesh must contain finite triangles")
+        lower, upper = mesh.min(axis=(0, 2)), mesh.max(axis=(0, 2))
         if bounds is not None:
             box = np.asarray(bounds, dtype=float)
-            model_min = np.array([self.__meshXmin, self.__meshYmin, self.__meshZmin])
-            model_max = np.array([self.__meshXmax, self.__meshYmax, self.__meshZmax])
             if (box.shape != (2, 3) or not np.isfinite(box).all()
-                    or np.any(box[0] >= box[1]) or np.any(box[0] > model_min)
-                    or np.any(box[1] < model_max)):
+                    or np.any(box[0] >= box[1]) or np.any(box[0] > lower) or np.any(box[1] < upper)):
                 raise ValueError("Bounding box must fully contain the mesh and have positive finite sizes")
-            self.__meshXmin, self.__meshYmin, self.__meshZmin = box[0]
-            self.__meshXmax, self.__meshYmax, self.__meshZmax = box[1]
-            centers = [box[0, axis] + (np.arange(count) + 0.5) *
-                       (box[1, axis] - box[0, axis]) / count
-                       for axis, count in enumerate((self._Nx, self._Ny, self._Nz))]
-            self._gridCOx, self._gridCOy, self._gridCOz = centers
-
-        ### Check that the output grid is large enough to cover the mesh
-        gridcheckX = 0
-        gridcheckY = 0
-        gridcheckZ = 0
-        if (self._gridCOx.min()>self.__meshXmin or self._gridCOx.max()<self.__meshXmax):
-            if self._gridCOx.min()>self.__meshXmin:
-                self._gridCOx = np.insert(self._gridCOx,0,self.__meshXmin,0)
-                gridcheckX = gridcheckX + 1
-            if self._gridCOx.max()<self.__meshXmax:
-                self._gridCOx = np.insert(self._gridCOx,self._gridCOx.size,self.__meshXmax,0)
-                gridcheckX = gridcheckX + 2
-
-        if (self._gridCOy.min()>self.__meshYmin or self._gridCOy.max()<self.__meshYmax):
-            if self._gridCOy.min()>self.__meshYmin:
-                self._gridCOy = np.insert(self._gridCOy,0,self.__meshYmin,0)
-                gridcheckY = gridcheckY + 1
-            if self._gridCOy.max()<self.__meshYmax:
-                self._gridCOy = np.insert(self._gridCOy,self._gridCOy.size,self.__meshYmax,0)
-                gridcheckY = gridcheckY + 2
-        if (self._gridCOz.min()>self.__meshZmin or self._gridCOz.max()<self.__meshZmax):
-            if self._gridCOz.min()>self.__meshZmin:
-                self._gridCOz = np.insert(self._gridCOz,0,self.__meshZmin,0)
-                gridcheckZ = gridcheckZ + 1
-            if self._gridCOz.max()<self.__meshZmax:
-                self._gridCOz = np.insert(self._gridCOz,self._gridCOz.size,self.__meshZmax,0)
-                gridcheckZ = gridcheckZ + 2
-        
-        
-        ### VOXELISE USING THE USER DEFINED RAY DIRECTION(S)
-        #======================================================
-
-        # Count the number of voxels in each direction:
-        voxcountX = self._gridCOx.size
-        voxcountY = self._gridCOy.size
-        voxcountZ = self._gridCOz.size
-
-        # Prepare logical array to hold the voxelised data:
-        gridOUTPUT      = np.zeros( (voxcountX,voxcountY,voxcountZ,len(ray)), dtype=bool)
-        countdirections = 0
-        
-        if parallel:
-            if ray.find('x') + 1:
-                gridOUTPUT[:,:,:,countdirections] = np.transpose(_VOXELISE_MP(self._gridCOy,self._gridCOz,self._gridCOx,meshXYZ[:,[1,2,0],:]),(2,0,1))
-                countdirections = countdirections + 1
-                if PYPRINT: print("gridOUTPUT x: ", gridOUTPUT.shape, gridOUTPUT.sum())
-            if ray.find('y') + 1:
-                gridOUTPUT[:,:,:,countdirections] = np.transpose(_VOXELISE_MP(self._gridCOz,self._gridCOx,self._gridCOy,meshXYZ[:,[2,0,1],:]),(1,2,0))
-                countdirections = countdirections + 1
-                if PYPRINT: print("gridOUTPUT y: ", gridOUTPUT.shape, gridOUTPUT.sum())
-            if ray.find('z') + 1:
-                gridOUTPUT[:,:,:,countdirections] = _VOXELISE_MP(self._gridCOx,self._gridCOy,self._gridCOz,meshXYZ)
-                countdirections = countdirections + 1
-                if PYPRINT: print("gridOUTPUT z: ", gridOUTPUT.shape, gridOUTPUT.sum())
-        else:
-            if ray.find('x') + 1:
-                gridOUTPUT[:,:,:,countdirections] = np.transpose(_VOXELISE(self._gridCOy,self._gridCOz,self._gridCOx,meshXYZ[:,[1,2,0],:]),(2,0,1))
-                countdirections = countdirections + 1
-                if PYPRINT: print("gridOUTPUT x: ", gridOUTPUT.shape, gridOUTPUT.sum())
-            if ray.find('y') + 1:
-                gridOUTPUT[:,:,:,countdirections] = np.transpose(_VOXELISE(self._gridCOz,self._gridCOx,self._gridCOy,meshXYZ[:,[2,0,1],:]),(1,2,0))
-                countdirections = countdirections + 1
-                if PYPRINT: print("gridOUTPUT y: ", gridOUTPUT.shape, gridOUTPUT.sum())
-            if ray.find('z') + 1:
-                gridOUTPUT[:,:,:,countdirections] = _VOXELISE(self._gridCOx,self._gridCOy,self._gridCOz,meshXYZ)
-                countdirections = countdirections + 1
-                if PYPRINT: print("gridOUTPUT z: ", gridOUTPUT.shape, gridOUTPUT.sum())
-
-        # Combine the results of each ray-tracing direction:
-        if len(ray)>1:
-            gridOUTPUT = np.sum(gridOUTPUT,axis=3)>=int(len(ray)/2)
-
-        ### RETURN THE OUTPUT GRID TO THE SIZE REQUIRED BY THE USER (IF IT WAS CHANGED EARLIER)
-        #======================================================
-        if gridcheckX == 1:
-            gridOUTPUT = gridOUTPUT[1:,:,:]
-            self._gridCOx    = self._gridCOx[1:]
-        elif gridcheckX == 2:
-            gridOUTPUT = gridOUTPUT[:-1,:,:]
-            self._gridCOx    = self._gridCOx[:-1]
-        elif gridcheckX == 3:
-            gridOUTPUT = gridOUTPUT[1:-1,:,:]
-            self._gridCOx    = self._gridCOx[1:-1]
-
-        if gridcheckY == 1:
-            gridOUTPUT = gridOUTPUT[:,1:,:]
-            self._gridCOy    = self._gridCOy[1:]
-        elif gridcheckY == 2:
-            gridOUTPUT = gridOUTPUT[:,:-1,:]
-            self._gridCOy    = self._gridCOy[:-1]
-        elif gridcheckY == 3:
-            gridOUTPUT = gridOUTPUT[:,1:-1,:]
-            self._gridCOy    = self._gridCOy[1:-1]
-
-        if gridcheckZ == 1:
-            gridOUTPUT = gridOUTPUT[:,:,1:]
-            self._gridCOz    = self._gridCOz[1:]
-        elif gridcheckZ == 2:
-            gridOUTPUT = gridOUTPUT[:,:,:-1]
-            self._gridCOz    = self._gridCOz[:-1]
-        elif gridcheckZ == 3:
-            gridOUTPUT = gridOUTPUT[:,:,1:-1]
-            self._gridCOz    = self._gridCOz[1:-1]
-        
-        if PYPRINT:
-            print("voxelgrid sum: ", gridOUTPUT.shape, gridOUTPUT.sum())
-        
-        self._voxelgrid = gridOUTPUT
+            lower, upper = box
+        if np.any(upper <= lower):
+            raise ValueError("Grid must have positive extent on every axis")
+        self.__meshXmin, self.__meshYmin, self.__meshZmin = lower
+        counts = (self._Nx, self._Ny, self._Nz)
+        self._spacing = (upper - lower) / (np.asarray(counts) + (0.5 if bounds is None else 0.0))
+        centers = [lo + (np.arange(count) + 0.5) * step for lo, count, step in zip(lower, counts, self._spacing)]
+        self._gridCOx, self._gridCOy, self._gridCOz = centers
+        # Boundary samples participate in ambiguous-ray correction, but are never returned.
+        padded = [np.r_[lo, axis, hi] for lo, axis, hi in zip(lower, centers, upper)]
+        votes = np.zeros(counts, dtype=np.uint8)
+        for axis in ray:
+            order = {"x": (1, 2, 0), "y": (2, 0, 1), "z": (0, 1, 2)}[axis]
+            gx, gy, gz = (padded[i] for i in order)
+            oriented = mesh if axis == "z" else mesh[:, order, :]
+            sampled = _VOXELISE(gx, gy, gz, oriented, parallel)
+            votes += sampled[1:-1, 1:-1, 1:-1].transpose(np.argsort(order))
+        grid = votes >= (len(ray) + 1) // 2
+        # Keep the existing singleton direction dimension for single-axis callers.
+        self._voxelgrid = grid[..., None] if len(ray) == 1 else grid
         return self._voxelgrid
 
 
@@ -379,7 +251,7 @@ class Voxel:
             print("voxelgrid is not generated, run Voxel.VOXELISE first !!!")
             return
         
-        ele_vox = self._voxelgrid.transpose((2,1,0))
+        ele_vox = self._voxelgrid.reshape(self._Nx, self._Ny, self._Nz).transpose((2,1,0))
         self._nele = len(np.nonzero(ele_vox)[0])
         
         NX, NY, NZ = ele_vox.shape
@@ -421,19 +293,9 @@ class Voxel:
         self._nod_coor[:,2] = nod_y[nod_vox]
         self._nod_coor[:,0] = nod_z[nod_vox]
 
-        dx = (self.__meshXmax - self.__meshXmin) / (self._Nx + 0.5)
-        dy = (self.__meshYmax - self.__meshYmin) / (self._Ny + 0.5)
-        dz = (self.__meshZmax - self.__meshZmin) / (self._Nz + 0.5)
+        origin = (self.__meshXmin, self.__meshYmin, self.__meshZmin)
+        self._nod_coor_abs = origin + self._nod_coor * self._spacing
 
-        lx = np.arange(self.__meshXmin, self.__meshXmax + dx, dx)
-        ly = np.arange(self.__meshYmin, self.__meshYmax + dy, dy)
-        lz = np.arange(self.__meshZmin, self.__meshZmax + dz, dz)
-        
-        self._nod_coor_abs = np.zeros((self._nnod, 3),dtype=float)
-        self._nod_coor_abs[:, 0] = lx[self._nod_coor[:, 0]]
-        self._nod_coor_abs[:, 1] = ly[self._nod_coor[:, 1]]
-        self._nod_coor_abs[:, 2] = lz[self._nod_coor[:, 2]]
-        
         if PYPRINT:
             print("gen_vox_info finished")
         
@@ -458,161 +320,68 @@ class Voxel:
 
 
 
-def _ray_hit_depths(triangles, x, y, depth_origin, tolerance):
-    """Intersect a Z ray using projected barycentric coordinates and local depth."""
-    a = triangles[:, :, 0]
-    b = triangles[:, :, 1] - a
-    c = triangles[:, :, 2] - a
-    determinant = b[:, 0] * c[:, 1] - b[:, 1] * c[:, 0]
-    crosses_plane = determinant != 0
-    a, b, c = a[crosses_plane], b[crosses_plane], c[crosses_plane]
-    determinant = determinant[crosses_plane]
-    px, py = x - a[:, 0], y - a[:, 1]
-    u = (px * c[:, 1] - py * c[:, 0]) / determinant
-    v = (b[:, 0] * py - b[:, 1] * px) / determinant
-    inside = (u >= -1e-12) & (v >= -1e-12) & (u + v <= 1 + 1e-12)
-    hits = (a[inside, 2] - depth_origin) + u[inside] * b[inside, 2] + v[inside] * c[inside, 2]
-    hits.sort()
-    # Adjacent triangles can report the same crossing on their shared edge.
-    distinct = np.diff(hits, prepend=-np.inf) > tolerance
-    return hits[distinct]
+def _owns_edge(edge, dx, dy, sign):
+    # Orient the top-left rule consistently for either triangle winding.
+    inclusive = (sign * dy > 0) | ((dy == 0) & (sign * dx < 0))
+    return (sign * edge > 0) | ((edge == 0) & inclusive)
 
 
-def _VOXELISE(gridCOx,gridCOy,gridCOz,meshXYZ):
-    # Count the number of voxels in each direction:
-    voxcountX = gridCOx.size
-    voxcountY = gridCOy.size
-    voxcountZ = gridCOz.size
+def _ray_hit_depths(triangles, x, y, depth_origin):
+    """Sort half-open triangle crossings, retaining both hits at a tangency."""
+    ax, bx, cx = (triangles[:, 0, :] - x).T
+    ay, by, cy = (triangles[:, 1, :] - y).T
+    area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    sign = np.sign(area)
+    ab = ax * by - ay * bx
+    bc = bx * cy - by * cx
+    ca = cx * ay - cy * ax
+    inside = ((area != 0) & _owns_edge(ab, bx - ax, by - ay, sign)
+              & _owns_edge(bc, cx - bx, cy - by, sign)
+              & _owns_edge(ca, ax - cx, ay - cy, sign))
+    az, bz, cz = triangles[inside, 2, :].T
+    u = ca[inside] / area[inside]
+    v = ab[inside] / area[inside]
+    return np.sort((az - depth_origin) + u * (bz - az) + v * (cz - az))
 
-    # Prepare logical array to hold the voxelised data:
-    gridOUTPUT = np.zeros( (voxcountX,voxcountY,voxcountZ), dtype=int)
 
-    # Identify the min and max x,y,z coordinates (cm) of the mesh:
-    meshXmin = meshXYZ[:,0,:].min()
-    meshXmax = meshXYZ[:,0,:].max()
-    meshYmin = meshXYZ[:,1,:].min()
-    meshYmax = meshXYZ[:,1,:].max()
-    meshZmin = meshXYZ[:,2,:].min()
-    meshZmax = meshXYZ[:,2,:].max()
-    depths = gridCOz - meshZmin
-    hit_tolerance = 32 * np.finfo(float).eps * (meshZmax - meshZmin)
+def _VOXELISE(gx, gy, gz, mesh, parallel=False):
+    minima, maxima = mesh.min(axis=2), mesh.max(axis=2)
+    origin = minima[:, 2].min()
+    depths = gz - origin
+    xs = np.flatnonzero((gx >= minima[:, 0].min()) & (gx <= maxima[:, 0].max()))
+    ys = np.flatnonzero((gy >= minima[:, 1].min()) & (gy <= maxima[:, 1].max()))
 
-    # Identify the min and max x,y coordinates (pixels) of the mesh:
-    meshXminp = np.where( np.abs(gridCOx-meshXmin)==np.abs(gridCOx-meshXmin).min() )[0][0]
-    meshXmaxp = np.where( np.abs(gridCOx-meshXmax)==np.abs(gridCOx-meshXmax).min() )[0][0]
-    meshYminp = np.where( np.abs(gridCOy-meshYmin)==np.abs(gridCOy-meshYmin).min() )[0][0]
-    meshYmaxp = np.where( np.abs(gridCOy-meshYmax)==np.abs(gridCOy-meshYmax).min() )[0][0]
-
-    # Make sure min < max for the mesh coordinates:
-    if meshXminp > meshXmaxp:
-        meshXminp,meshXmaxp = meshXmaxp,meshXminp
-    if meshYminp > meshYmaxp:
-        meshYminp,meshYmaxp = meshYmaxp,meshYminp
-
-    # Identify the min and max x,y,z coordinates of each facet:
-    meshXYZmin = np.min(meshXYZ,axis=2)
-    meshXYZmax = np.max(meshXYZ,axis=2)
-
-    #======================================================
-    # VOXELISE THE MESH
-    #======================================================
-    correctionLIST = []
-    # Loop through each x,y pixel.
-    # The mesh will be voxelised by passing rays in the z-direction through
-    # each x,y pixel, and finding the locations where the rays cross the mesh.
-    for loopY in range(meshYminp,meshYmaxp+1):
-        # - 1a - Find which mesh facets could possibly be crossed by the ray:
-        possibleCROSSLISTy = np.where( (meshXYZmin[:,1]<=gridCOy[loopY]) & (meshXYZmax[:,1]>=gridCOy[loopY]) )[0]
-
-        for loopX in range(meshXminp,meshXmaxp+1):       
-            # - 1b - Find which mesh facets could possibly be crossed by the ray:
-            possibleCROSSLIST = possibleCROSSLISTy[ (meshXYZmin[possibleCROSSLISTy,0]<=gridCOx[loopX]) & (meshXYZmax[possibleCROSSLISTy,0]>=gridCOx[loopX]) ]
-
-            if possibleCROSSLIST.size == 0:
+    def scan_row(y):
+        slab = np.zeros((gx.size, gz.size), dtype=bool)
+        ambiguous = []
+        row = np.flatnonzero((minima[:, 1] <= gy[y]) & (gy[y] <= maxima[:, 1]))
+        for x in xs:
+            faces = row[(minima[row, 0] <= gx[x]) & (gx[x] <= maxima[row, 0])]
+            if not faces.size:
                 continue
-            hits = _ray_hit_depths(meshXYZ[possibleCROSSLIST], gridCOx[loopX], gridCOy[loopY],
-                                   meshZmin, hit_tolerance)
+            hits = _ray_hit_depths(mesh[faces], gx[x], gy[y], origin)
             if hits.size % 2:
-                correctionLIST.append((loopX, loopY))
+                ambiguous.append((x, y))
                 continue
-            for entry, exit in zip(hits[::2], hits[1::2]):
-                gridOUTPUT[loopX, loopY, (entry < depths) & (depths < exit)] = 1
+            for entry, exit_depth in zip(hits[::2], hits[1::2]):
+                slab[x] |= (entry < depths) & (depths < exit_depth)
+        return y, slab, ambiguous
 
-    for x, y in correctionLIST:
-        # Treat out-of-grid neighbors as empty, including at the lower edge.
-        neighbors = gridOUTPUT[max(0, x - 1):x + 2, max(0, y - 1):y + 2, :]
-        votes = np.count_nonzero(neighbors, axis=(0, 1)) - gridOUTPUT[x, y, :]
-        gridOUTPUT[x, y, votes >= 4] = True
-
-    return gridOUTPUT
-
-
-import multiprocessing
-NUM_CORES = multiprocessing.cpu_count()
-from joblib import Parallel, delayed
-
-def _VOXELISE_MP(gridCOx,gridCOy,gridCOz,meshXYZ):
-    # Count the number of voxels in each direction:
-    voxcountX = gridCOx.size
-    voxcountY = gridCOy.size
-    voxcountZ = gridCOz.size
-
-    # Prepare logical array to hold the voxelised data:
-    gridshape = (voxcountX,voxcountY,voxcountZ)
-
-    # Identify the min and max x,y,z coordinates (cm) of the mesh:
-    meshXmin = meshXYZ[:,0,:].min()
-    meshXmax = meshXYZ[:,0,:].max()
-    meshYmin = meshXYZ[:,1,:].min()
-    meshYmax = meshXYZ[:,1,:].max()
-    
-
-    # Identify the min and max x,y coordinates (pixels) of the mesh:
-    meshXminp = np.where( np.abs(gridCOx-meshXmin)==np.abs(gridCOx-meshXmin).min() )[0][0]
-    meshXmaxp = np.where( np.abs(gridCOx-meshXmax)==np.abs(gridCOx-meshXmax).min() )[0][0]
-    meshYminp = np.where( np.abs(gridCOy-meshYmin)==np.abs(gridCOy-meshYmin).min() )[0][0]
-    meshYmaxp = np.where( np.abs(gridCOy-meshYmax)==np.abs(gridCOy-meshYmax).min() )[0][0]
-
-    # Make sure min < max for the mesh coordinates:
-    if meshXminp > meshXmaxp:
-        meshXminp,meshXmaxp = meshXmaxp,meshXminp
-    if meshYminp > meshYmaxp:
-        meshYminp,meshYmaxp = meshYmaxp,meshYminp
-
-    #======================================================
-    # VOXELISE THE MESH
-    #======================================================
-
-    parallel_obj = Parallel(n_jobs=int(NUM_CORES*0.5),verbose=0,backend='loky')
-    result = parallel_obj(delayed(_ray_1direction)(i,gridshape,meshXYZ,gridCOx,gridCOy,gridCOz,meshXminp,meshXmaxp) for i in range(meshYminp,meshYmaxp+1))
-    gridOUTPUT = np.array(result).sum(axis=0)
-    
-    return gridOUTPUT
-
-
-def _ray_1direction(loopY,gridshape,meshXYZ,gridCOx,gridCOy,gridCOz,meshXminp,meshXmaxp):
-    # - 1a - Find which mesh facets could possibly be crossed by the ray:
-    # Identify the min and max x,y,z coordinates of each facet:
-    meshXYZmin = np.min(meshXYZ,axis=2)
-    meshXYZmax = np.max(meshXYZ,axis=2)
-    meshZmin = meshXYZ[:,2,:].min()
-    meshZmax = meshXYZ[:,2,:].max()
-    depths = gridCOz - meshZmin
-    hit_tolerance = 32 * np.finfo(float).eps * (meshZmax - meshZmin)
-    gridTemp = np.zeros(gridshape, dtype=int)
-    coory = gridCOy[loopY]
-    possibleCROSSLISTy = np.where( (meshXYZmin[:,1]<=coory) & (meshXYZmax[:,1]>=coory) )[0]
-    for loopX in range(meshXminp,meshXmaxp+1):       
-        # - 1b - Find which mesh facets could possibly be crossed by the ray:
-        coorx = gridCOx[loopX]
-        possibleCROSSLIST = possibleCROSSLISTy[ (meshXYZmin[possibleCROSSLISTy,0]<=coorx) & (meshXYZmax[possibleCROSSLISTy,0]>=coorx) ]
-        if possibleCROSSLIST.size == 0:
-            continue
-        hits = _ray_hit_depths(meshXYZ[possibleCROSSLIST], coorx, coory, meshZmin, hit_tolerance)
-        if hits.size % 2 == 0:
-            for entry, exit in zip(hits[::2], hits[1::2]):
-                gridTemp[loopX, loopY, (entry < depths) & (depths < exit)] = 1
-    return gridTemp
+    grid = np.zeros((gx.size, gy.size, gz.size), dtype=bool)
+    workers = min(len(ys), max(1, NUM_CORES // 2))
+    if parallel and workers > 1:
+        rows = Parallel(n_jobs=workers, return_as="generator")(delayed(scan_row)(y) for y in ys)
+    else:
+        rows = map(scan_row, ys)
+    corrections = []
+    for y, slab, ambiguous in rows:
+        grid[:, y, :] = slab
+        corrections.extend(ambiguous)
+    for x, y in corrections:
+        neighbors = grid[max(0, x - 1):x + 2, max(0, y - 1):y + 2, :]
+        votes = np.count_nonzero(neighbors, axis=(0, 1)) - grid[x, y, :]
+        grid[x, y, votes >= 4] = True
+    return grid
 
 
 if __name__=="__main__":

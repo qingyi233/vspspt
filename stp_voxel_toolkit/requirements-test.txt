@@ -1,0 +1,3 @@
+coverage>=7.10.6,<8
+gcovr>=8,<9
+pybind11>=3,<4

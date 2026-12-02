@@ -25,6 +25,8 @@ from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
 
+from stl_writer import write_ascii_stl
+
 from non_design_to_vgm import select_non_design
 from stl_surface_to_vgm import surface_stl_to_voxels
 from vtk_selection_to_vgm import iter_solid_load_voxels, read_occupancy, selected_voxels, write_vgm_stream
@@ -102,32 +104,6 @@ def log_put(q: queue.Queue, message: str) -> None:
 
 def stage_put(q: queue.Queue, stage: str, seconds: float, detail: str) -> None:
     q.put(("stage", stage, seconds, detail))
-
-
-def write_ascii_stl(stl_path: Path, name: str, vertices: list[tuple[float, float, float]]) -> None:
-    def normal(a, b, c):
-        ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
-        vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
-        nx = uy * vz - uz * vy
-        ny = uz * vx - ux * vz
-        nz = ux * vy - uy * vx
-        length = (nx * nx + ny * ny + nz * nz) ** 0.5
-        if length == 0:
-            return 0.0, 0.0, 0.0
-        return nx / length, ny / length, nz / length
-
-    with stl_path.open("w", encoding="ascii", newline="\n") as f:
-        f.write(f"solid {name}\n")
-        for i in range(0, len(vertices), 3):
-            tri = vertices[i : i + 3]
-            nx, ny, nz = normal(tri[0], tri[1], tri[2])
-            f.write(f"  facet normal {nx:.9g} {ny:.9g} {nz:.9g}\n")
-            f.write("    outer loop\n")
-            for x, y, z in tri:
-                f.write(f"      vertex {x:.9g} {y:.9g} {z:.9g}\n")
-            f.write("    endloop\n")
-            f.write("  endfacet\n")
-        f.write(f"endsolid {name}\n")
 
 
 def collect_gmsh_triangles() -> list[tuple[float, float, float]]:

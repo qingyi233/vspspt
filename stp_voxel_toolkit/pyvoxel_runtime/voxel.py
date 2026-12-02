@@ -48,7 +48,7 @@ class Voxel:
         Voxel class initializtion function
         """
         self.voxel = lib.Voxel(*size)
-        self._Nx, self._Ny, self._Nz = size
+        self._Nx, self._Ny, self._Nz = size or (0, 0, 0)
     
     @property
     def Nx(self):
@@ -117,9 +117,7 @@ class Voxel:
         initialize grid size with int values "x" "y" "z"
         """
         self.voxel.initSize(x, y, z)
-        self._Nx = self.voxel.NX
-        self._Ny = self.voxel.NY
-        self._Nz = self.voxel.NZ
+        self._Nx, self._Ny, self._Nz = x, y, z
 
     
     def VOXELISE(self, mesharg, ray="xyz", parallel=True, bounds=None):

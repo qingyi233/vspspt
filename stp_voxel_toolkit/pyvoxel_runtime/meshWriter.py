@@ -68,7 +68,7 @@ def write_vtu(FILENAME:str, type:int, nodes:np.ndarray, elements:np.ndarray):
             "<Points>\n"
             "<DataArray type = \"Float32\" Name = \"Points\" NumberOfComponents = \"3\" format = \"binary\">\n")
         data_bytes = nodes.astype(np.float32).tobytes()
-        header = np.array(len(data_bytes), dtype=np.uint)
+        header = np.array(len(data_bytes), dtype="<u4")
         f.write(base64.b64encode(header.tobytes() + data_bytes).decode())
 
         f.write("\n"
@@ -77,7 +77,7 @@ def write_vtu(FILENAME:str, type:int, nodes:np.ndarray, elements:np.ndarray):
             "<Cells>\n"
             "<DataArray type = \"Int32\" Name = \"connectivity\" format = \"binary\">\n")
         data_bytes = elements.astype(np.int32).tobytes()
-        header = np.array(len(data_bytes), dtype=int)
+        header = np.array(len(data_bytes), dtype="<u4")
         f.write(base64.b64encode(header.tobytes() + data_bytes).decode())
 
         f.write("\n"
@@ -85,7 +85,7 @@ def write_vtu(FILENAME:str, type:int, nodes:np.ndarray, elements:np.ndarray):
             "<DataArray type = \"Int32\" Name = \"offsets\" format = \"binary\">\n")
         offsets = np.arange(elements.shape[1], elements.size+1, elements.shape[1], dtype=np.int32)
         data_bytes = offsets.tobytes()
-        header = np.array(len(data_bytes), dtype=int)
+        header = np.array(len(data_bytes), dtype="<u4")
         f.write(base64.b64encode(header.tobytes() + data_bytes).decode())
 
         f.write("\n"
@@ -93,7 +93,7 @@ def write_vtu(FILENAME:str, type:int, nodes:np.ndarray, elements:np.ndarray):
             "<DataArray type = \"Int32\" Name = \"types\" format = \"binary\">\n")
         types = np.full(elements.shape[0], type).astype(np.int32)
         data_bytes = types.tobytes()
-        header = np.array(len(data_bytes), dtype=int)
+        header = np.array(len(data_bytes), dtype="<u4")
         f.write(base64.b64encode(header.tobytes() + data_bytes).decode())
 
         f.write("\n"

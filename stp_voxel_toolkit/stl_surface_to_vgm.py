@@ -47,6 +47,16 @@ def point_triangle_distance_squared(points: np.ndarray, tri: np.ndarray) -> np.n
     a, b, c = tri
     ab = b - a
     ac = c - a
+    if not np.cross(ab, ac).any():
+        # A zero-area facet is its longest segment (or a single point).
+        start, end = max(((a, b), (a, c), (b, c)), key=lambda pair: np.sum((pair[1] - pair[0]) ** 2))
+        edge = end - start
+        length2 = edge @ edge
+        delta = points - start
+        if length2:
+            t = np.clip((delta @ edge) / length2, 0, 1)
+            delta = delta - t[:, None] * edge
+        return np.sum(delta ** 2, axis=1)
     ap = points - a
     d1 = ap @ ab
     d2 = ap @ ac

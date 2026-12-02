@@ -1,5 +1,7 @@
 # stp2voxel
 
+在仓库根目录运行 `.\run_tests.ps1` 可检验当前代码。逐行覆盖报告和测试文件索引见[回归测试说明](stp_voxel_toolkit/README.md#每次修改后的检验)。
+
 
 
 ## Getting started

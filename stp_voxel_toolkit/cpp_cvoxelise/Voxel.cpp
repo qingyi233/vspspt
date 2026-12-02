@@ -1,47 +1,44 @@
+#include <set>
 #include "Voxel.h"
 #include <iomanip>
 #include <cmath>
-#include <limits>
 
-// Compute the hit in a local frame to avoid cancellation in the world-space plane equation.
+// Half-open projected edges assign a shared diagonal to one facet. At a
+// silhouette both incident facets contribute, or neither does, preserving parity.
+static bool ownsEdge(double edge, double dx, double dy, double sign)
+{
+    if (edge != 0.0) return sign * edge > 0.0;
+    return sign * dy > 0.0 || (dy == 0.0 && sign * dx < 0.0);
+}
+
 static bool rayIntersectionDepth(const py::array_t<double>& mesh, int face, double x, double y,
                                  double depthOrigin, double& depth)
 {
-    double ax = mesh.at(face, 0, 0), ay = mesh.at(face, 1, 0);
-    double bx = mesh.at(face, 0, 1) - ax, by = mesh.at(face, 1, 1) - ay;
-    double cx = mesh.at(face, 0, 2) - ax, cy = mesh.at(face, 1, 2) - ay;
-    double determinant = bx * cy - by * cx;
-    if (determinant == 0.0) return false; // Parallel ray or degenerate projection.
-    double u = ((x - ax) * cy - (y - ay) * cx) / determinant;
-    double v = (bx * (y - ay) - by * (x - ax)) / determinant;
-    if (u < -1e-12 || v < -1e-12 || u + v > 1.0 + 1e-12)
-        return false;
+    const double ax = mesh.at(face, 0, 0) - x, ay = mesh.at(face, 1, 0) - y;
+    const double bx = mesh.at(face, 0, 1) - x, by = mesh.at(face, 1, 1) - y;
+    const double cx = mesh.at(face, 0, 2) - x, cy = mesh.at(face, 1, 2) - y;
+    const double area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    if (area == 0.0) return false;
+    const double sign = area > 0.0 ? 1.0 : -1.0;
+    const double ab = ax * by - ay * bx;
+    const double bc = bx * cy - by * cx;
+    const double ca = cx * ay - cy * ax;
+    if (!ownsEdge(ab, bx - ax, by - ay, sign) ||
+        !ownsEdge(bc, cx - bx, cy - by, sign) ||
+        !ownsEdge(ca, ax - cx, ay - cy, sign)) return false;
+
     const double az = mesh.at(face, 2, 0);
-    depth = (az - depthOrigin) + u * (mesh.at(face, 2, 1) - az) + v * (mesh.at(face, 2, 2) - az);
+    depth = (az - depthOrigin) + (ca / area) * (mesh.at(face, 2, 1) - az)
+                               + (ab / area) * (mesh.at(face, 2, 2) - az);
     return true;
 }
 
-static void mergeCoincidentHits(std::vector<double>& hits, double tolerance)
-{
-    if (hits.empty()) return;
-    std::sort(hits.begin(), hits.end());
-    size_t count = 1;
-    double previous = hits.front();
-    for (size_t index = 1; index < hits.size(); ++index) {
-        const double depth = hits[index];
-        if (depth - previous > tolerance)
-            hits[count++] = depth;
-        previous = depth;
-    }
-    hits.resize(count);
-}
-
-static void correctAmbiguousRays(py::array_t<int>& grid, const std::vector<int>& rays)
+static void correctAmbiguousRays(py::array_t<int>& grid, const std::vector<std::pair<int, int>>& rays)
 {
     auto cells = grid.mutable_unchecked<3>();
-    for (size_t index = 0; index < rays.size(); index += 2) {
-        const py::ssize_t x = rays[index];
-        const py::ssize_t y = rays[index + 1];
+    for (const auto& ray : rays) {
+        const py::ssize_t x = ray.second;
+        const py::ssize_t y = ray.first;
         const auto firstX = std::max<py::ssize_t>(0, x - 1);
         const auto lastX = std::min(cells.shape(0) - 1, x + 1);
         const auto firstY = std::max<py::ssize_t>(0, y - 1);
@@ -84,17 +81,27 @@ py::array_t<int> Voxel::VOXELISE(std::string filename, std::string raydirection,
 py::array_t<int> Voxel::VOXELISE(py::array_t<double> mesh, std::string raydirection, bool parallel, py::object bounds)
 {
 	
-	py::array_t<double> meshXYZ = mesh;
+	if (NX < 1 || NY < 1 || NZ < 1)
+        throw py::value_error("Grid dimensions must be positive");
+    if (raydirection.empty() || raydirection.find_first_not_of("xyz") != std::string::npos ||
+        raydirection.size() != std::set<char>(raydirection.begin(), raydirection.end()).size())
+        throw py::value_error("ray must contain distinct axes from xyz");
+    if (mesh.ndim() != 3 || mesh.shape(1) != 3 || mesh.shape(2) != 3 || mesh.size() == 0)
+        throw py::value_error("Mesh must contain finite triangles");
+    py::array_t<double> meshXYZ = mesh;
 	auto local = py::dict();
 	// IDENTIFY THE MIN AND MAX X,Y,Z COORDINATES OF THE POLYGON MESH
 	py::ssize_t N = meshXYZ.shape(0);
-	//double meshXmin, meshYmin, meshZmin, meshXmax, meshYmax, meshZmax;
+	//double meshXmin, meshYmin, meshZmin, meshXmax, meshYmax;
 	__meshXmin = meshXYZ[py::make_tuple(py::slice(0, N, 1), 0, py::slice(0, 3, 1))].attr("min")().cast<double>();
 	__meshXmax = meshXYZ[py::make_tuple(py::slice(0, N, 1), 0, py::slice(0, 3, 1))].attr("max")().cast<double>();
 	__meshYmin = meshXYZ[py::make_tuple(py::slice(0, N, 1), 1, py::slice(0, 3, 1))].attr("min")().cast<double>();
 	__meshYmax = meshXYZ[py::make_tuple(py::slice(0, N, 1), 1, py::slice(0, 3, 1))].attr("max")().cast<double>();
 	__meshZmin = meshXYZ[py::make_tuple(py::slice(0, N, 1), 2, py::slice(0, 3, 1))].attr("min")().cast<double>();
 	__meshZmax = meshXYZ[py::make_tuple(py::slice(0, N, 1), 2, py::slice(0, 3, 1))].attr("max")().cast<double>();
+
+    for (double limit : {__meshXmin, __meshXmax, __meshYmin, __meshYmax, __meshZmin, __meshZmax})
+        if (!std::isfinite(limit)) throw py::value_error("Mesh must contain finite triangles");
 
 	if (!bounds.is_none()) {
 		auto box = py::array_t<double>::ensure(bounds);
@@ -110,105 +117,29 @@ py::array_t<int> Voxel::VOXELISE(py::array_t<double> mesh, std::string raydirect
 		__meshXmin = box.at(0, 0); __meshYmin = box.at(0, 1); __meshZmin = box.at(0, 2);
 		__meshXmax = box.at(1, 0); __meshYmax = box.at(1, 1); __meshZmax = box.at(1, 2);
 	}
-	// Explicit box coordinates use the same cell centers as the VTK/VGM geometry.
+    if (__meshXmin >= __meshXmax || __meshYmin >= __meshYmax || __meshZmin >= __meshZmax)
+        throw py::value_error("Grid must have positive extent on every axis");
+    // Explicit box coordinates use the same cell centers as the VTK/VGM geometry.
 	double extra = bounds.is_none() ? 0.5 : 0.0;
-	double dx = (__meshXmax - __meshXmin) / (NX + extra);
-	double dy = (__meshYmax - __meshYmin) / (NY + extra);
-	double dz = (__meshZmax - __meshZmin) / (NZ + extra);
+	dx = (__meshXmax - __meshXmin) / (NX + extra);
+	dy = (__meshYmax - __meshYmin) / (NY + extra);
+	dz = (__meshZmax - __meshZmin) / (NZ + extra);
 
-	RowVectorXd lx = RowVectorXd::LinSpaced(NX, __meshXmin + dx / 2.0, (__meshXmin + dx / 2.0) + dx * (NX - 1));
-	RowVectorXd ly = RowVectorXd::LinSpaced(NY, __meshYmin + dy / 2.0, (__meshYmin + dy / 2.0) + dy * (NY - 1));
-	RowVectorXd lz = RowVectorXd::LinSpaced(NZ, __meshZmin + dz / 2.0, (__meshZmin + dz / 2.0) + dz * (NZ - 1));
+    // Always reserve one boundary sample at either end for the ray correction pass.
+    auto paddedAxis = [](double lo, double hi, double spacing, int count) {
+        py::array_t<double> coords(count + 2);
+        auto data = coords.mutable_unchecked<1>();
+        data(0) = lo;
+        for (int i = 0; i < count; ++i)
+            data(i + 1) = lo + (i + 0.5) * spacing;
+        data(count + 1) = hi;
+        return coords;
+    };
+    gridCOx = paddedAxis(__meshXmin, __meshXmax, dx, NX);
+    gridCOy = paddedAxis(__meshYmin, __meshYmax, dy, NY);
+    gridCOz = paddedAxis(__meshZmin, __meshZmax, dz, NZ);
 
-
-	//Check that the output grid is large enough to cover the mesh
-	int gridcheckX = 0, gridcheckY = 0, gridcheckZ = 0;
-	if (lx.minCoeff() > __meshXmin || lx.maxCoeff() < __meshXmax)
-	{
-		if (lx.minCoeff() > __meshXmin) gridcheckX = gridcheckX + 1;
-		if (lx.maxCoeff() < __meshXmax) gridcheckX = gridcheckX + 2;
-	}
-	if (ly.minCoeff() > __meshYmin || ly.maxCoeff() < __meshYmax)
-	{
-		if (ly.minCoeff() > __meshYmin) gridcheckY = gridcheckY + 1;
-		if (ly.maxCoeff() < __meshYmax) gridcheckY = gridcheckY + 2;
-	}
-	if (lz.minCoeff() > __meshZmin || lz.maxCoeff() < __meshZmax)
-	{
-		if (lz.minCoeff() > __meshZmin) gridcheckZ = gridcheckZ + 1;
-		if (lz.maxCoeff() < __meshZmax) gridcheckZ = gridcheckZ + 2;
-	}
-
-	// copy Eigen::RowVectorXd to py::array_t
-	switch (gridcheckX)
-	{
-	case 1:
-		gridCOx = py::array_t<double>(NX + 1);
-		gridCOx.mutable_data(0)[0] = __meshXmin;
-		for (size_t i = 0; i < NX; i++)
-			gridCOx.mutable_data(i + 1)[0] = lx(i);
-		break;
-	case 2:
-		gridCOx = py::array_t<double>(NX + 1);
-		for (size_t i = 0; i < NX; i++)
-			gridCOx.mutable_data(i)[0] = lx(i);
-		gridCOx.mutable_data(NX)[0] = __meshXmax;
-		break;
-	case 3:
-		gridCOx = py::array_t<double>(NX + 2);
-		gridCOx.mutable_data(0)[0] = __meshXmin;
-		for (size_t i = 0; i < NX; i++)
-			gridCOx.mutable_data(i + 1)[0] = lx(i);
-		gridCOx.mutable_data(NX+1)[0] = __meshXmax;
-		break;
-	}
-	switch (gridcheckY)
-	{
-	case 1:
-		gridCOy = py::array_t<double>(NY + 1);
-		gridCOy.mutable_data(0)[0] = __meshYmin;
-		for (size_t i = 0; i < NY; i++)
-			gridCOy.mutable_data(i + 1)[0] = ly(i);
-		break;
-	case 2:
-		gridCOy = py::array_t<double>(NY + 1);
-		for (size_t i = 0; i < NY; i++)
-			gridCOy.mutable_data(i)[0] = ly(i);
-		gridCOy.mutable_data(NY)[0] = __meshYmax;
-		break;
-	case 3:
-		gridCOy = py::array_t<double>(NY + 2);
-		gridCOy.mutable_data(0)[0] = __meshYmin;
-		for (size_t i = 0; i < NY; i++)
-			gridCOy.mutable_data(i + 1)[0] = ly(i);
-		gridCOy.mutable_data(NY + 1)[0] = __meshYmax;
-		break;
-	}
-	switch (gridcheckZ)
-	{
-	case 1:
-		gridCOz = py::array_t<double>(NZ + 1);
-		gridCOz.mutable_data(0)[0] = __meshZmin;
-		for (size_t i = 0; i < NZ; i++)
-			gridCOz.mutable_data(i + 1)[0] = lz(i);
-		break;
-	case 2:
-		gridCOz = py::array_t<double>(NZ + 1);
-		for (size_t i = 0; i < NZ; i++)
-			gridCOz.mutable_data(i)[0] = lz(i);
-		gridCOz.mutable_data(NZ)[0] = __meshZmax;
-		break;
-	case 3:
-		gridCOz = py::array_t<double>(NZ + 2);
-		gridCOz.mutable_data(0)[0] = __meshZmin;
-		for (size_t i = 0; i < NZ; i++)
-			gridCOz.mutable_data(i + 1)[0] = lz(i);
-		gridCOz.mutable_data(NZ+1)[0] = __meshZmax;
-		break;
-	}
-
-	
-	// VOXELISE USING THE USER DEFINED RAY DIRECTION
+    // VOXELISE USING THE USER DEFINED RAY DIRECTION
 	//======================================================
 
 	// Count the number of voxels in each direction :
@@ -227,8 +158,7 @@ py::array_t<int> Voxel::VOXELISE(py::array_t<double> mesh, std::string raydirect
 	if (raydirection.find("x") + 1) {
 		auto slice = py::make_tuple(py::slice(0, N, 1), py::make_tuple(1, 2, 0), py::slice(0, 3, 1));
 		py::array_t<int> rayX;
-		if(parallel) rayX = _VOXELISE_Parallel(gridCOy, gridCOz, gridCOx, meshXYZ[slice].cast<py::array_t<double>>());
-		else rayX = _VOXELISE(gridCOy, gridCOz, gridCOx, meshXYZ[slice].cast<py::array_t<double>>());
+		rayX = _VOXELISE(gridCOy, gridCOz, gridCOx, meshXYZ[slice].cast<py::array_t<double>>(), parallel);
 		gridOUTPUT[py::make_tuple(py::slice(0, voxcountX, 1),
 			py::slice(0, voxcountY, 1),
 			py::slice(0, voxcountZ, 1),
@@ -241,8 +171,7 @@ py::array_t<int> Voxel::VOXELISE(py::array_t<double> mesh, std::string raydirect
 	if (raydirection.find("y") + 1) {
 		auto slice = py::make_tuple(py::slice(0, N, 1), py::make_tuple(2, 0, 1), py::slice(0, 3, 1));
 		py::array_t<int> rayY;
-		if(parallel) rayY = _VOXELISE_Parallel(gridCOz, gridCOx, gridCOy, meshXYZ[slice].cast<py::array_t<double>>());
-		else rayY = _VOXELISE(gridCOz, gridCOx, gridCOy, meshXYZ[slice].cast<py::array_t<double>>());
+		rayY = _VOXELISE(gridCOz, gridCOx, gridCOy, meshXYZ[slice].cast<py::array_t<double>>(), parallel);
 		gridOUTPUT[py::make_tuple(py::slice(0, voxcountX, 1),
 			py::slice(0, voxcountY, 1),
 			py::slice(0, voxcountZ, 1),
@@ -254,8 +183,7 @@ py::array_t<int> Voxel::VOXELISE(py::array_t<double> mesh, std::string raydirect
 	}
 	if (raydirection.find("z") + 1) {
 		py::array_t<int> rayZ;
-		if (parallel) rayZ = _VOXELISE_Parallel(gridCOx, gridCOy, gridCOz, meshXYZ);
-		else rayZ = _VOXELISE(gridCOx, gridCOy, gridCOz, meshXYZ);
+		rayZ = _VOXELISE(gridCOx, gridCOy, gridCOz, meshXYZ, parallel);
 		gridOUTPUT[py::make_tuple(py::slice(0, voxcountX, 1),
 			py::slice(0, voxcountY, 1),
 			py::slice(0, voxcountZ, 1),
@@ -268,59 +196,19 @@ py::array_t<int> Voxel::VOXELISE(py::array_t<double> mesh, std::string raydirect
 	// Combine the results of each ray - tracing direction :
 	if (raydirection.size() > 1) {
 		local["gridOUT"] = gridOUTPUT.attr("sum")("axis"_a = 3);
-		local["raySize"] = raydirection.size() / 2;
+		local["raySize"] = (raydirection.size() + 1) / 2;
 		gridOUTPUT = py::eval("gridOUT >= raySize", local);
 	}
 
 	// RETURN THE OUTPUT GRID TO THE SIZE REQUIRED BY THE USER (IF IT WAS CHANGED EARLIER)
 	//======================================================
-	switch (gridcheckX)
-	{
-	case 1:
-		gridOUTPUT = gridOUTPUT[py::make_tuple(py::slice(1, voxcountX, 1), py::slice(0, voxcountY, 1), py::slice(0, voxcountZ, 1))].cast<py::array_t<int>>();
-		gridCOx = gridCOx[py::make_tuple(py::slice(1, voxcountX, 1))].cast<py::array_t<double>>();
-		break;
-	case 2:
-		gridOUTPUT = gridOUTPUT[py::make_tuple(py::slice(0, voxcountX - 1, 1), py::slice(0, voxcountY, 1), py::slice(0, voxcountZ, 1))].cast<py::array_t<int>>();
-		gridCOx = gridCOx[py::make_tuple(py::slice(0, voxcountX - 1, 1))].cast<py::array_t<double>>();
-		break;
-	case 3:
-		gridOUTPUT = gridOUTPUT[py::make_tuple(py::slice(1, voxcountX - 1, 1), py::slice(0, voxcountY, 1), py::slice(0, voxcountZ, 1))].cast<py::array_t<int>>();
-		gridCOx = gridCOx[py::make_tuple(py::slice(1, voxcountX - 1, 1))].cast<py::array_t<double>>();
-		break;
-	}
-
-	switch (gridcheckY)
-	{
-	case 1:
-		gridOUTPUT = gridOUTPUT[py::make_tuple(py::slice(0, voxcountX, 1), py::slice(1, voxcountY, 1), py::slice(0, voxcountZ, 1))].cast<py::array_t<int>>();
-		gridCOy = gridCOy[py::make_tuple(py::slice(1, voxcountY, 1))].cast<py::array_t<double>>();
-		break;
-	case 2:
-		gridOUTPUT = gridOUTPUT[py::make_tuple(py::slice(0, voxcountX, 1), py::slice(0, voxcountY - 1, 1), py::slice(0, voxcountZ, 1))].cast<py::array_t<int>>();
-		gridCOy = gridCOy[py::make_tuple(py::slice(0, voxcountY - 1, 1))].cast<py::array_t<double>>();
-		break;
-	case 3:
-		gridOUTPUT = gridOUTPUT[py::make_tuple(py::slice(0, voxcountX, 1), py::slice(1, voxcountY - 1, 1), py::slice(0, voxcountZ, 1))].cast<py::array_t<int>>();
-		gridCOy = gridCOy[py::make_tuple(py::slice(1, voxcountY - 1, 1))].cast<py::array_t<double>>();
-		break;
-	}
-
-	switch (gridcheckZ)
-	{
-	case 1:
-		gridOUTPUT = gridOUTPUT[py::make_tuple(py::slice(0, voxcountX, 1), py::slice(0, voxcountY, 1), py::slice(1, voxcountZ, 1))].cast<py::array_t<int>>();
-		gridCOz = gridCOz[py::make_tuple(py::slice(1, voxcountZ, 1))].cast<py::array_t<double>>();
-		break;
-	case 2:
-		gridOUTPUT = gridOUTPUT[py::make_tuple(py::slice(0, voxcountX, 1), py::slice(0, voxcountY, 1), py::slice(0, voxcountZ - 1, 1))].cast<py::array_t<int>>();
-		gridCOz = gridCOz[py::make_tuple(py::slice(0, voxcountZ - 1, 1))].cast<py::array_t<double>>();
-		break;
-	case 3:
-		gridOUTPUT = gridOUTPUT[py::make_tuple(py::slice(0, voxcountX, 1), py::slice(0, voxcountY, 1), py::slice(1, voxcountZ - 1, 1))].cast<py::array_t<int>>();
-		gridCOz = gridCOz[py::make_tuple(py::slice(1, voxcountZ - 1, 1))].cast<py::array_t<double>>();
-		break;
-	}
+    auto xs = py::slice(1, voxcountX - 1, 1);
+    auto ys = py::slice(1, voxcountY - 1, 1);
+    auto zs = py::slice(1, voxcountZ - 1, 1);
+    gridOUTPUT = gridOUTPUT[py::make_tuple(xs, ys, zs)].cast<py::array_t<int>>();
+    gridCOx = gridCOx[xs].cast<py::array_t<double>>();
+    gridCOy = gridCOy[ys].cast<py::array_t<double>>();
+    gridCOz = gridCOz[zs].cast<py::array_t<double>>();
 #ifdef PYPRINT
 	py::print("voxelgrid sum: ", "(", gridOUTPUT.shape(0), gridOUTPUT.shape(1), gridOUTPUT.shape(2), ")", gridOUTPUT.attr("sum")());
 #endif // PYPRINT
@@ -329,7 +217,7 @@ py::array_t<int> Voxel::VOXELISE(py::array_t<double> mesh, std::string raydirect
 }
 
 
-py::array_t<int> Voxel::_VOXELISE(py::array_t<double> gx, py::array_t<double> gy, py::array_t<double> gz, py::array_t<double> meshXYZ)
+py::array_t<int> Voxel::_VOXELISE(py::array_t<double> gx, py::array_t<double> gy, py::array_t<double> gz, py::array_t<double> meshXYZ, bool parallel)
 {
 	// get_eigen_array from numpy ndarray
 	RowArrayX<double> gridCOx = toRowArray(gx);
@@ -344,119 +232,15 @@ py::array_t<int> Voxel::_VOXELISE(py::array_t<double> gx, py::array_t<double> gy
 	setConstValue(gridOUTPUT, (int)0);
 
 	py::ssize_t N = meshXYZ.shape(0);
-	double meshXmin, meshXmax, meshYmin, meshYmax, meshZmin, meshZmax;
+	double meshXmin, meshYmin, meshZmin, meshXmax, meshYmax;
 	meshXmin = meshXYZ[py::make_tuple(py::slice(0, N, 1), 0, py::slice(0, 3, 1))].attr("min")().cast<double>();
 	meshXmax = meshXYZ[py::make_tuple(py::slice(0, N, 1), 0, py::slice(0, 3, 1))].attr("max")().cast<double>();
 	meshYmin = meshXYZ[py::make_tuple(py::slice(0, N, 1), 1, py::slice(0, 3, 1))].attr("min")().cast<double>();
 	meshYmax = meshXYZ[py::make_tuple(py::slice(0, N, 1), 1, py::slice(0, 3, 1))].attr("max")().cast<double>();
 	meshZmin = meshXYZ[py::make_tuple(py::slice(0, N, 1), 2, py::slice(0, 3, 1))].attr("min")().cast<double>();
-	meshZmax = meshXYZ[py::make_tuple(py::slice(0, N, 1), 2, py::slice(0, 3, 1))].attr("max")().cast<double>();
 
 	// Grid samples and hits use the same local depth, independent of world position.
 	gridCOz -= meshZmin;
-	const double hitTolerance = 32 * std::numeric_limits<double>::epsilon() * (meshZmax - meshZmin);
-
-	// Identify the min and max x, y coordinates(pixels) of the mesh :
-	py::ssize_t meshXminp, meshXmaxp, meshYminp, meshYmaxp, temp, row;
-	RowArrayX<double> gxmin = (gridCOx - meshXmin).abs();
-	RowArrayX<double> gxmax = (gridCOx - meshXmax).abs();
-	RowArrayX<double> gymin = (gridCOy - meshYmin).abs();
-	RowArrayX<double> gymax = (gridCOy - meshYmax).abs();
-	//find where gxmin == gxmin.min()
-	gxmin.minCoeff(&row,&meshXminp);
-	gxmax.minCoeff(&row,&meshXmaxp);	
-	gymin.minCoeff(&row,&meshYminp);
-	gymax.minCoeff(&row,&meshYmaxp);
-
-	// Make sure min < max for the mesh coordinates :
-	if (meshXminp > meshXmaxp) {
-		temp = meshXminp;
-		meshXminp = meshXmaxp;
-		meshXmaxp = temp;
-	}
-	if (meshYminp > meshYmaxp) {
-		temp = meshYminp;
-		meshYminp = meshYmaxp;
-		meshYmaxp = temp;
-	}
-	// Identify the min and max x, y, z coordinates of each facet :
-	py::array_t<double> meshXYZmin = meshXYZ.attr("min")("axis"_a = 2);
-	py::array_t<double> meshXYZmax = meshXYZ.attr("max")("axis"_a = 2);
-
-	// VOXELISE THE MESH
-	//======================================================
-
-	std::vector<int> correctionLIST; // shape N x 2 later
-	//The mesh will be voxelised by passing rays in the z - direction through each x, y pixel, 
-	for (int loopY = meshYminp; loopY < meshYmaxp + 1; loopY++) {
-		// - 1a - Find which mesh facets could possibly be crossed by the ray:
-		std::vector<int> possibleCROSSLISTy;
-		for (int i = 0; i < meshXYZmin.shape(0); i++) {
-			if ((meshXYZmin.mutable_at(i,1) <= gridCOy(loopY)) && (meshXYZmax.mutable_at(i, 1) >= gridCOy(loopY)))
-				possibleCROSSLISTy.push_back(i);
-		}
-
-		for (int loopX = meshXminp; loopX < meshXmaxp + 1; loopX++) {
-			// - 1b - Find which mesh facets could possibly be crossed by the ray:
-			std::vector<int> possibleCROSSLIST;
-			for (int j = 0; j < possibleCROSSLISTy.size(); j++) {
-				if ((meshXYZmin.mutable_at(possibleCROSSLISTy.at(j), 0) <= gridCOx(loopX)) && (meshXYZmax.mutable_at(possibleCROSSLISTy.at(j), 0) >= gridCOx(loopX)))
-					possibleCROSSLIST.push_back(possibleCROSSLISTy.at(j));
-			}
-
-			std::vector<double> hits;
-			for (int face : possibleCROSSLIST) {
-				double depth;
-				if (rayIntersectionDepth(meshXYZ, face, gridCOx(loopX), gridCOy(loopY), meshZmin, depth))
-					hits.push_back(depth);
-			}
-			mergeCoincidentHits(hits, hitTolerance);
-			if (hits.size() % 2 != 0) {
-				correctionLIST.push_back(loopX);
-				correctionLIST.push_back(loopY);
-				continue;
-			}
-			for (size_t index = 0; index < hits.size(); index += 2) {
-				for (py::ssize_t z = 0; z < voxcountZ; ++z) {
-					if (hits[index] < gridCOz(z) && gridCOz(z) < hits[index + 1])
-						gridOUTPUT.mutable_at(loopX, loopY, z) = 1;
-				}
-			}
-
-		}
-
-
-	}
-	correctAmbiguousRays(gridOUTPUT, correctionLIST);
-	return gridOUTPUT;
-}
-
-py::array_t<int> Voxel::_VOXELISE_Parallel(py::array_t<double> gx, py::array_t<double> gy, py::array_t<double> gz, py::array_t<double> meshXYZ)
-{
-	// get_eigen_array from numpy ndarray
-	RowArrayX<double> gridCOx = toRowArray(gx);
-	RowArrayX<double> gridCOy = toRowArray(gy);
-	RowArrayX<double> gridCOz = toRowArray(gz);
-	// Count the number of voxels in each direction :
-	py::ssize_t voxcountX = gridCOx.size();
-	py::ssize_t voxcountY = gridCOy.size();
-	py::ssize_t voxcountZ = gridCOz.size();
-	// Prepare logical array to hold the voxelised data :
-	py::array_t<int> gridOUTPUT = py::array_t<int>(voxcountX * voxcountY * voxcountZ).attr("reshape")(std::make_tuple(voxcountX, voxcountY, voxcountZ));
-	setConstValue(gridOUTPUT, (int)0);
-
-	py::ssize_t N = meshXYZ.shape(0);
-	double meshXmin, meshYmin, meshZmin, meshXmax, meshYmax, meshZmax;
-	meshXmin = meshXYZ[py::make_tuple(py::slice(0, N, 1), 0, py::slice(0, 3, 1))].attr("min")().cast<double>();
-	meshXmax = meshXYZ[py::make_tuple(py::slice(0, N, 1), 0, py::slice(0, 3, 1))].attr("max")().cast<double>();
-	meshYmin = meshXYZ[py::make_tuple(py::slice(0, N, 1), 1, py::slice(0, 3, 1))].attr("min")().cast<double>();
-	meshYmax = meshXYZ[py::make_tuple(py::slice(0, N, 1), 1, py::slice(0, 3, 1))].attr("max")().cast<double>();
-	meshZmin = meshXYZ[py::make_tuple(py::slice(0, N, 1), 2, py::slice(0, 3, 1))].attr("min")().cast<double>();
-	meshZmax = meshXYZ[py::make_tuple(py::slice(0, N, 1), 2, py::slice(0, 3, 1))].attr("max")().cast<double>();
-
-	// Grid samples and hits use the same local depth, independent of world position.
-	gridCOz -= meshZmin;
-	const double hitTolerance = 32 * std::numeric_limits<double>::epsilon() * (meshZmax - meshZmin);
 
 	// Identify the min and max x, y coordinates(pixels) of the mesh :
 	py::ssize_t meshXminp, meshXmaxp, meshYminp, meshYmaxp, temp, row;
@@ -488,9 +272,9 @@ py::array_t<int> Voxel::_VOXELISE_Parallel(py::array_t<double> gx, py::array_t<d
 	// VOXELISE THE MESH
 	//======================================================
 
-	std::vector<int> correctionLIST; // shape N x 2 later
+	std::vector<std::pair<int, int>> correctionLIST; // (row, column)
 	//The mesh will be voxelised by passing rays in the z - direction through each x, y pixel, 
-#pragma omp parallel for shared(correctionLIST)
+#pragma omp parallel for if(parallel) shared(correctionLIST)
 	for (int loopY = meshYminp; loopY < meshYmaxp + 1; loopY++) {
 		// - 1a - Find which mesh facets could possibly be crossed by the ray:
 		std::vector<int> possibleCROSSLISTy;
@@ -513,12 +297,11 @@ py::array_t<int> Voxel::_VOXELISE_Parallel(py::array_t<double> gx, py::array_t<d
 				if (rayIntersectionDepth(meshXYZ, face, gridCOx(loopX), gridCOy(loopY), meshZmin, depth))
 					hits.push_back(depth);
 			}
-			mergeCoincidentHits(hits, hitTolerance);
+			std::sort(hits.begin(), hits.end());
 			if (hits.size() % 2 != 0) {
 #pragma omp critical
 				{
-					correctionLIST.push_back(loopX);
-					correctionLIST.push_back(loopY);
+					correctionLIST.emplace_back(loopY, loopX);
 				}
 				continue;
 			}
@@ -533,6 +316,7 @@ py::array_t<int> Voxel::_VOXELISE_Parallel(py::array_t<double> gx, py::array_t<d
 
 
 	}
+	if (parallel) std::sort(correctionLIST.begin(), correctionLIST.end());
 	correctAmbiguousRays(gridOUTPUT, correctionLIST);
 	return gridOUTPUT;
 }
@@ -556,7 +340,7 @@ bool Voxel::gen_vox_info() {
 		py::print("voxelgrid is not generated, run Voxel.VOXELISE first !!!");
 		return 0;
 	}
-	py::array_t<int> ele_vox = voxelgrid.attr("transpose")(py::make_tuple(2, 1, 0));
+	py::array_t<int> ele_vox = voxelgrid.attr("reshape")(NX, NY, NZ).attr("transpose")(py::make_tuple(2, 1, 0));
 	size_t NNX = ele_vox.shape(0);
 	size_t NNY = ele_vox.shape(1);
 	size_t NNZ = ele_vox.shape(2);
@@ -644,9 +428,6 @@ bool Voxel::gen_vox_info() {
 					order++;
 				}
 
-	double dx = (__meshXmax - __meshXmin) / (NX + 0.5);
-	double dy = (__meshYmax - __meshYmin) / (NY + 0.5);
-	double dz = (__meshZmax - __meshZmin) / (NZ + 0.5);
 	
 	RowVectorXd lx = RowVectorXd::LinSpaced(NX + 1, __meshXmin, __meshXmin + dx * NX);
 	RowVectorXd ly = RowVectorXd::LinSpaced(NY + 1, __meshYmin, __meshYmin + dy * NY);

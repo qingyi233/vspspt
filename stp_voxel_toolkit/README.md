@@ -274,4 +274,50 @@ docs\TIME_COMPARISON.md
 cpp_cvoxelise\BUILD.md
 ```
 
-注意：这个环境中 C++ 的 `parallel=True` 不稳定，工具默认使用 C++ 串行路径 `parallel=False`，速度仍明显快于 Python。
+GUI 和 CLI 默认使用 C++ 串行体素化。开发测试可通过下文的 `-NativeCoverage` 构建启用 OpenMP 的扩展并检验并行路径。
+
+## 开孔体素化回归测试
+
+在仓库根目录运行以下 PowerShell 命令。第一条运行开孔专项，第二条运行全部测试。
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s stp_voxel_toolkit/tests -p test_voxel_holes.py -v
+.\.venv\Scripts\python.exe -m unittest discover -s stp_voxel_toolkit/tests -v
+```
+
+`tests/fixtures/tangent_hole.stl` 可以直接导入 GUI。选择最长轴 10 格、自动包围盒和 `xyz` 射线，导出占用 VTK。网格尺寸为 10 × 7 × 2。在两个 Z 切层中，中心坐标 y = 4.5、x = 3.5、4.5、5.5、6.5 的四格都应为空。旧版会沿 X 在这里生成连线。
+
+`tests/test_voxel_holes.py` 用孔壁的截面方程生成逐格期望值，并从导出的 VTK 读回结果。测试也会在临时目录生成带圆形通孔的 STEP，检查每层孔内和孔外的体素。修改 C++ 相交或投票逻辑后，先按 [构建说明](cpp_cvoxelise/BUILD.md) 更新运行库，再运行测试。
+
+## 每次修改后的检验
+
+在仓库根目录打开 PowerShell。普通回归使用项目的 Python 3.14 虚拟环境、Tk 和随包发布的 C++ 扩展。新环境可先运行 `setup_env.bat`。测试会创建临时模型和输出文件。
+
+```powershell
+.\run_tests.ps1
+```
+
+要查看逐行和分支覆盖报告，先安装开发测试依赖，再按修改的位置选择命令。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r stp_voxel_toolkit/requirements-test.txt
+.\run_tests.ps1 -Coverage
+.\run_tests.ps1 -NativeCoverage
+```
+
+- `-Coverage` 统计 Python 应用模块、运行库及 CLI 子进程，在 `test-results/html/index.html` 标出未执行行和分支。全库综合覆盖率低于 93% 或有断言失败时，命令返回非零状态。
+- `-NativeCoverage` 需要同一套 MinGW-w64 的 `g++` 和 `gcov` 在 PATH 中。它从当前 C++ 源码编译临时扩展，启用两个 OpenMP 线程，在隔离副本中运行同一套测试，并用已知字节序列检验原生 Base64 编解码器。报告写入 `test-results/native/index.html`。准备交付运行库时，再按[构建说明](cpp_cvoxelise/BUILD.md)编译发行版并运行普通回归。
+- 只运行单个文件时，可用 `.\.venv\Scripts\python.exe -m unittest discover -s stp_voxel_toolkit/tests -p test_runtime_mesh.py -v`。把文件名换成下表中的对应文件即可。
+
+| 修改位置 | 对应测试 | 检查内容 |
+| --- | --- | --- |
+| 射线相交、孔壁、投票 | `test_voxel_holes.py` | 截面方程逐格对照、相切、平移、绕序、圆孔 STEP 和 STL 到 VTK |
+| 采样、表面提取、选区距离 | `test_geometry_properties.py` | 固定种子的 16 组实体重建、外法向、面对应的体素编号、串并行选区 |
+| Python 和 C++ 运行库 | `test_runtime_mesh.py` | STL 读写、大坐标、小尺寸、节点坐标、六面体连接、VTU 数据块、错误输入 |
+| 文件协议及网格统计 | `test_file_contracts.py` | ASCII/二进制 VTK、FIELD、截断数据、定宽数字、无效包围盒 |
+| 模型生成和 VGM | `test_model_generation.py`、`test_vgm_subdivisions.py` | CLI 与 GUI、细分、材料、约束、载荷、节点统计和坐标 |
+| 非设计域 | `test_non_design.py` | 区域闭合、实体交集、单元编号、损坏材料卡、失败时保护已有输出 |
+| GUI | `test_gui_workflows.py` | 中文 STEP 文件、缓存复用、后台成功与失败、过期统计、参数和对话框 |
+| 求解器调用和基准脚本 | `test_solver_and_benchmark.py` | 工作目录隔离、参数、日志、输出回拷、失败返回码。外部求解进程使用替身 |
+
+新增几何反例时，把最小输入和独立预期值放进对应测试，断言孔内、孔壁和实体的位置。只比较总体素数会漏掉位置互换的错误。覆盖率报告衡量执行范围，几何断言和文件读回负责检查输出是否正确。

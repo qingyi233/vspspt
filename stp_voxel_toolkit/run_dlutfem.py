@@ -33,6 +33,9 @@ def safe_job_name(text: str) -> str:
 
 
 def copy_solver_runtime(source_bin: Path, target_bin: Path, refresh: bool = False) -> None:
+    source_bin, target_bin = source_bin.resolve(), target_bin.resolve()
+    if source_bin.is_relative_to(target_bin) or target_bin.is_relative_to(source_bin):
+        raise ValueError("Solver runtime source and destination overlap")
     if refresh and target_bin.exists():
         shutil.rmtree(target_bin)
     target_bin.mkdir(parents=True, exist_ok=True)
@@ -108,6 +111,12 @@ def run_dlutfem(
     job_name = safe_job_name(job or vgm_path.stem)
     runtime_bin = work_root / "bin"
     run_dir = work_root / "run" / job_name
+
+    for original in (vgm_path, solver_bin, output_dir):
+        if original.is_relative_to(run_dir) or original.is_relative_to(runtime_bin):
+            raise ValueError(f"Input or output is inside a managed working directory: {original}")
+    if run_dir.is_relative_to(solver_bin):
+        raise ValueError("Solver source overlaps the job directory")
 
     log(f"[1/5] 准备求解器运行库: {runtime_bin}")
     copy_solver_runtime(solver_bin, runtime_bin, refresh=refresh_bin)

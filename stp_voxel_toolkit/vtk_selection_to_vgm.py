@@ -338,42 +338,25 @@ def bdf_field(value: object) -> str:
     except ValueError as exc:
         raise ValueError(f"BDF small-field value is longer than 8 characters: {text!r}") from exc
 
-    candidates = []
-    for precision in range(6, 0, -1):
-        candidates.append(f"{number:.{precision}E}".replace("E+0", "E+").replace("E-0", "E-"))
-    candidates.extend(
-        [
-            f"{number:.7g}",
-            f"{number:.6g}",
-            f"{number:.5g}",
-            f"{number:.4g}",
-            f"{number:.3g}",
-            f"{number:.2g}",
-            f"{number:.1g}",
-        ]
-    )
-    for candidate in candidates:
-        candidate = candidate.replace("e+", "E+").replace("e-", "E-")
-        if len(candidate) <= 8:
-            return f"{candidate:>8}"
-    raise ValueError(f"Cannot fit numeric value into 8-character BDF field: {text!r}")
+    if isinstance(value, (int, np.integer)):
+        raise ValueError(f"Integer {value} exceeds an 8-character BDF field")
+    return bdf_real(number).rjust(8)
 
 
 def bdf_real(value: float) -> str:
-    text = f"{value:.6g}"
-    if "e" not in text.lower() and "." not in text:
-        text += "."
-    if len(text) <= 8:
-        return text
-    for precision in range(5, 0, -1):
+    # Keep as many significant figures as the small field allows. An exponent
+    # needs neither a plus sign nor leading zeroes (e.g. -1.235E6 fits).
+    if not np.isfinite(value):
+        raise ValueError("BDF real values must be finite")
+    for precision in range(8, 0, -1):
         text = f"{value:.{precision}g}"
-        if "e" not in text.lower() and "." not in text:
+        if "e" in text:
+            mantissa, exponent = text.split("e")
+            text = f"{mantissa}E{int(exponent)}"
+        elif "." not in text:
             text += "."
         if len(text) <= 8:
             return text
-    text = f"{value:.1E}".replace("E+0", "E+").replace("E-0", "E-")
-    if len(text) <= 8:
-        return text
     raise ValueError(f"Cannot fit real value into 8-character BDF field: {value!r}")
 
 

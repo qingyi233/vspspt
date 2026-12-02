@@ -66,4 +66,4 @@ grid = voxel.Voxel(nx, ny, nz).VOXELISE(mesh_vertices, ray="xyz", parallel=False
 
 指定网格包围盒时，传入 `bounds=np.array([最小角点, 最大角点])`。包围盒必须完整包含网格；采样点为 `min + (index + 0.5) * (max - min) / count`，与输出 VTK/VGM 的单元间距一致。
 
-当前环境测试发现 `parallel=True` 会崩溃，所以默认禁用并行分支。
+在仓库根目录运行 `.\run_tests.ps1 -NativeCoverage` 可在隔离目录编译带 OpenMP 和覆盖率计数器的扩展，并通过双线程测试串行和并行调用。运行 `.\run_tests.ps1` 验证随包分发的扩展。

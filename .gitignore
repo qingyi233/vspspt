@@ -6,6 +6,7 @@
 *.stp
 *.step
 *.stl
+!/stp_voxel_toolkit/tests/fixtures/tangent_hole.stl
 *.vtk
 *.vti
 *.vgm
@@ -53,3 +54,8 @@ x64/
 *.pdf
 Thumbs.db
 desktop.ini
+
+# Local regression reports
+.coverage
+.coverage.*
+/test-results/
